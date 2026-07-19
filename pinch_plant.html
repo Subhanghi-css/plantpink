@@ -1,0 +1,571 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Pinch Garden</title>
+<style>
+  :root{
+    --stem-green: #37ffb0;
+    --stem-green-dark: #0b6b4a;
+    --petal-pink-outer: #ff3fa4;
+    --gold: #ffe08a;
+  }
+  *{box-sizing:border-box;}
+  html,body{
+    margin:0; padding:0; width:100%; height:100%; overflow:hidden;
+    background:#000;
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    color:#eaf6ff;
+  }
+  #stage{ position:relative; width:100vw; height:100vh; }
+  #sceneCanvas{ position:absolute; inset:0; width:100%; height:100%; display:block; }
+
+  /* hidden capture video - not visible, just feeds the canvas + mediapipe */
+  #video{
+    position:absolute; width:2px; height:2px; opacity:0; pointer-events:none; top:0; left:0;
+  }
+
+  #hud{
+    position:absolute; top:16px; left:16px; z-index:5;
+    background:rgba(10,16,28,0.55);
+    backdrop-filter: blur(6px);
+    border:1px solid rgba(255,255,255,0.08);
+    border-radius:14px;
+    padding:14px 18px;
+    max-width:300px;
+  }
+  #hud h1{
+    font-size:15px; margin:0 0 6px 0; letter-spacing:0.5px;
+    background: linear-gradient(90deg, var(--stem-green), var(--petal-pink-outer));
+    -webkit-background-clip:text; background-clip:text; color:transparent;
+  }
+  #hud p{font-size:12px; line-height:1.5; margin:4px 0; color:#b9c8dc;}
+  .bar-row{margin-top:10px;}
+  .bar-label{font-size:11px; display:flex; justify-content:space-between; margin-bottom:3px; color:#cfe0f0;}
+  .bar-track{height:8px; border-radius:6px; background:rgba(255,255,255,0.08); overflow:hidden;}
+  .bar-fill{height:100%; width:0%; border-radius:6px; transition:width 0.05s linear;}
+  .fill-green{background:linear-gradient(90deg,#0b6b4a,#37ffb0); box-shadow:0 0 8px #37ffb0;}
+  .fill-pink{background:linear-gradient(90deg,#a3006b,#ff62c4); box-shadow:0 0 8px #ff62c4;}
+
+  #startBtn{
+    margin-top:12px; padding:9px 16px; border:none; border-radius:10px;
+    background:linear-gradient(90deg, var(--stem-green-dark), var(--petal-pink-outer));
+    color:white; font-weight:600; font-size:13px; cursor:pointer;
+    box-shadow:0 4px 14px rgba(255,63,164,0.25);
+  }
+  #startBtn:hover{filter:brightness(1.1);}
+  #startBtn:disabled{opacity:0.5; cursor:default;}
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="sceneCanvas"></canvas>
+
+  <div id="hud">
+    <h1>🌱 Pinch Garden</h1>
+    <p>Left hand pinch (thumb + index) grows the glowing stem &amp; leaves.<br/>
+       Right hand pinch blooms the pink lily — right on top of your camera view.</p>
+    <div class="bar-row">
+      <div class="bar-label"><span>Left hand — stem growth</span><span id="leftPct">0%</span></div>
+      <div class="bar-track"><div class="bar-fill fill-green" id="leftBar"></div></div>
+    </div>
+    <div class="bar-row">
+      <div class="bar-label"><span>Right hand — bloom</span><span id="rightPct">0%</span></div>
+      <div class="bar-track"><div class="bar-fill fill-pink" id="rightBar"></div></div>
+    </div>
+    <button id="startBtn">Start Camera</button>
+  </div>
+
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+
+<script>
+const videoEl = document.getElementById('video');
+const sceneCanvas = document.getElementById('sceneCanvas');
+const sceneCtx = sceneCanvas.getContext('2d');
+const startBtn = document.getElementById('startBtn');
+const leftBar = document.getElementById('leftBar');
+const rightBar = document.getElementById('rightBar');
+const leftPctEl = document.getElementById('leftPct');
+const rightPctEl = document.getElementById('rightPct');
+
+function resizeCanvases(){
+  sceneCanvas.width = window.innerWidth;
+  sceneCanvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resizeCanvases);
+resizeCanvases();
+
+// ---------- Hand tracking state ----------
+let targetLeftRatio = 0;
+let targetRightRatio = 0;
+let dispLeftRatio = 0;
+let dispRightRatio = 0;
+let handsDetected = false;
+
+const MIN_R = 0.22, MAX_R = 1.5;
+
+function dist2(a,b){ return Math.hypot(a.x-b.x, a.y-b.y); }
+
+function mapPinch(ratio){
+  let r01 = (ratio - MIN_R) / (MAX_R - MIN_R);
+  r01 = Math.max(0, Math.min(1, r01));
+  // gamma-boost the curve so mid-range pinches already read as mostly grown/bloomed -
+  // makes the effect reachable at any distance from the camera, not just up close
+  return Math.pow(r01, 0.6);
+}
+
+function onResults(results){
+  handsDetected = !!(results.multiHandLandmarks && results.multiHandLandmarks.length);
+  if (results.multiHandLandmarks && results.multiHandedness){
+    for (let i=0;i<results.multiHandLandmarks.length;i++){
+      const lm = results.multiHandLandmarks[i];
+      const label = results.multiHandedness[i].label; // 'Left' or 'Right'
+      const handSize = dist2(lm[0], lm[9]) || 0.001;
+      const pinch = dist2(lm[4], lm[8]);
+      const ratio = pinch / handSize;
+      const r01 = mapPinch(ratio);
+      if (label === 'Left'){ targetLeftRatio = r01; } else { targetRightRatio = r01; }
+    }
+  }
+}
+
+const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+hands.setOptions({
+  maxNumHands: 2,
+  modelComplexity: 1,
+  minDetectionConfidence: 0.6,
+  minTrackingConfidence: 0.6
+});
+hands.onResults(onResults);
+
+let camera = null;
+
+startBtn.addEventListener('click', async () => {
+  startBtn.disabled = true;
+  startBtn.textContent = 'Starting…';
+  try{
+    camera = new Camera(videoEl, {
+      onFrame: async () => { await hands.send({image: videoEl}); },
+      width: 1280,
+      height: 720
+    });
+    await camera.start();
+    startBtn.textContent = 'Camera running';
+  } catch(e){
+    startBtn.disabled = false;
+    startBtn.textContent = 'Try again';
+  }
+});
+
+// ---------- Scene rendering ----------
+let t = 0;
+const particles = [];
+
+function lerp(a,b,f){ return a + (b-a)*f; }
+function easeOutBack(x){
+  const c1=1.70158, c3=c1+1;
+  return 1 + c3*Math.pow(x-1,3) + c1*Math.pow(x-1,2);
+}
+
+// draw the live camera feed, mirrored, covering the full canvas (like a mirror/selfie view)
+function drawVideoBackground(w,h){
+  if (!videoEl.videoWidth){
+    sceneCtx.fillStyle = '#04070c';
+    sceneCtx.fillRect(0,0,w,h);
+    sceneCtx.fillStyle = '#8aa0b8';
+    sceneCtx.font = '15px sans-serif';
+    sceneCtx.textAlign = 'center';
+    sceneCtx.fillText('Press "Start Camera" to begin', w/2, h/2);
+    return;
+  }
+  const vw = videoEl.videoWidth, vh = videoEl.videoHeight;
+  const videoAspect = vw/vh, canvasAspect = w/h;
+  let drawW, drawH, offsetX, offsetY;
+  if (videoAspect > canvasAspect){
+    drawH = h; drawW = h*videoAspect;
+    offsetX = (w-drawW)/2; offsetY = 0;
+  } else {
+    drawW = w; drawH = w/videoAspect;
+    offsetX = 0; offsetY = (h-drawH)/2;
+  }
+  sceneCtx.save();
+  sceneCtx.translate(w,0);
+  sceneCtx.scale(-1,1);
+  sceneCtx.drawImage(videoEl, offsetX, offsetY, drawW, drawH);
+  sceneCtx.restore();
+
+  // subtle darken vignette so the glowing plant pops against the footage
+  const vg = sceneCtx.createRadialGradient(w/2,h*0.55,h*0.25, w/2,h*0.55,h*0.85);
+  vg.addColorStop(0,'rgba(0,0,0,0)');
+  vg.addColorStop(1,'rgba(0,0,0,0.35)');
+  sceneCtx.fillStyle = vg;
+  sceneCtx.fillRect(0,0,w,h);
+}
+
+function stemPoint(baseX, baseY, topY, tt, topXOffset=0, swayPhase=0){
+  const sway = Math.sin(t*0.9 + swayPhase) * 14 * tt;
+  const drift = topXOffset * Math.pow(tt, 1.4);
+  const cx = baseX + drift*0.5 + sway*0.6;
+  const y = lerp(baseY, topY, tt);
+  const x = (1-tt)*(1-tt)*baseX + 2*(1-tt)*tt*cx + tt*tt*(baseX + drift + sway);
+  return {x, y};
+}
+
+function drawLeaf(x, y, angle, size, side){
+  sceneCtx.save();
+  sceneCtx.translate(x,y);
+  sceneCtx.rotate(angle);
+  sceneCtx.scale(side, 1);
+
+  sceneCtx.shadowColor = '#37ffb0';
+  sceneCtx.shadowBlur = 18;
+  const grad = sceneCtx.createLinearGradient(0,0,size,0);
+  grad.addColorStop(0,'#0b6b4a');
+  grad.addColorStop(1,'#8dffce');
+  sceneCtx.fillStyle = grad;
+
+  sceneCtx.beginPath();
+  sceneCtx.moveTo(0,0);
+  sceneCtx.quadraticCurveTo(size*0.5, -size*0.35, size, 0);
+  sceneCtx.quadraticCurveTo(size*0.5, size*0.35, 0, 0);
+  sceneCtx.fill();
+
+  sceneCtx.strokeStyle = 'rgba(255,255,255,0.4)';
+  sceneCtx.lineWidth = 1;
+  sceneCtx.beginPath();
+  sceneCtx.moveTo(0,0);
+  sceneCtx.quadraticCurveTo(size*0.5,0,size*0.9,0);
+  sceneCtx.stroke();
+
+  sceneCtx.restore();
+}
+
+function drawStemAndLeaves(baseX, baseY, heightFrac, topXOffset=0, swayPhase=0, leafSlots=[0.35, 0.72]){
+  const maxHeight = Math.min(sceneCanvas.height*0.5, 380);
+  const topY = baseY - heightFrac*maxHeight;
+  if (heightFrac <= 0.012) return {tipX: baseX, tipY: baseY, hidden:true};
+
+  const segments = 40;
+  sceneCtx.save();
+  sceneCtx.shadowColor = '#37ffb0';
+  sceneCtx.shadowBlur = 22;
+  sceneCtx.strokeStyle = '#37ffb0';
+  sceneCtx.lineJoin = 'round';
+  sceneCtx.lineCap = 'round';
+
+  sceneCtx.beginPath();
+  let prev = stemPoint(baseX, baseY, topY, 0, topXOffset, swayPhase);
+  sceneCtx.moveTo(prev.x, prev.y);
+  for(let i=1;i<=segments;i++){
+    const tt = i/segments;
+    const p = stemPoint(baseX, baseY, topY, tt, topXOffset, swayPhase);
+    sceneCtx.lineWidth = lerp(7, 2, tt);
+    sceneCtx.lineTo(p.x, p.y);
+  }
+  sceneCtx.stroke();
+
+  sceneCtx.shadowBlur = 6;
+  sceneCtx.strokeStyle = 'rgba(220,255,240,0.9)';
+  sceneCtx.lineWidth = 1.2;
+  sceneCtx.beginPath();
+  prev = stemPoint(baseX, baseY, topY, 0, topXOffset, swayPhase);
+  sceneCtx.moveTo(prev.x, prev.y);
+  for(let i=1;i<=segments;i++){
+    const ttv = i/segments;
+    const p = stemPoint(baseX, baseY, topY, ttv, topXOffset, swayPhase);
+    sceneCtx.lineTo(p.x, p.y);
+  }
+  sceneCtx.stroke();
+  sceneCtx.restore();
+
+  leafSlots.forEach((slot, idx) => {
+    if (heightFrac >= slot*0.95){
+      const growAmt = Math.max(0, Math.min(1, (heightFrac - slot*0.95) / 0.18));
+      const scale = easeOutBack(growAmt);
+      if (scale > 0.02){
+        const p = stemPoint(baseX, baseY, topY, slot, topXOffset, swayPhase);
+        const side = idx % 2 === 0 ? 1 : -1;
+        const leafSize = 38 * Math.max(0, scale);
+        const angle = side>0 ? -0.55 : Math.PI+0.55;
+        drawLeaf(p.x, p.y, angle, leafSize, side);
+      }
+    }
+  });
+
+  const tipPt = stemPoint(baseX, baseY, topY, 1, topXOffset, swayPhase);
+  return {tipX: tipPt.x, tipY: tipPt.y};
+}
+
+function drawLily(cx, cy, bloom, stemPresent, scale=1, phase=0){
+  if (!stemPresent) return;
+  const bud = Math.max(bloom, 0.06);
+  const petalCount = 7;
+  const maxLen = 78 * scale;
+
+  // gentle idle sway - buds sway more, open flowers sway a touch less
+  const swayAmt = lerp(6, 2.5, bloom);
+  const sx = Math.sin(t*1.1 + phase) * swayAmt;
+  const sy = Math.cos(t*0.8 + phase*1.3) * swayAmt * 0.4;
+  // slow "breathing" pulse so it feels alive even mid-bloom
+  const pulse = 1 + Math.sin(t*2.4 + phase) * 0.035 * (0.4 + bloom*0.6);
+
+  sceneCtx.save();
+  sceneCtx.translate(cx + sx, cy + sy);
+  sceneCtx.rotate(Math.sin(t*0.7 + phase) * 0.08 * (1.3 - bloom*0.6));
+  sceneCtx.scale(pulse, pulse);
+
+  const haloR = 20 + bloom*70*scale;
+  const halo = sceneCtx.createRadialGradient(0,0,0, 0,0,haloR);
+  halo.addColorStop(0, `rgba(255,190,230,${0.35*bloom+0.05})`);
+  halo.addColorStop(1, 'rgba(255,190,230,0)');
+  sceneCtx.fillStyle = halo;
+  sceneCtx.beginPath();
+  sceneCtx.arc(0,0,haloR,0,Math.PI*2);
+  sceneCtx.fill();
+
+  for(let i=0;i<petalCount;i++){
+    const angle = (i/petalCount) * Math.PI*2;
+    // petals stay evenly spaced at all times - only their length/width grows,
+    // so the flower reads as "small bud getting bigger", not lopsided opening
+    const len = lerp(maxLen*0.16, maxLen, bud);
+    const widthMul = lerp(0.55, 1.0, bud);
+    const curl = lerp(0.0, 0.85, bud);
+
+    sceneCtx.save();
+    sceneCtx.rotate(angle);
+
+    sceneCtx.shadowColor = '#ff3fa4';
+    sceneCtx.shadowBlur = 20;
+    const pg = sceneCtx.createLinearGradient(0,0,0,-len);
+    pg.addColorStop(0, '#ffe6f5');
+    pg.addColorStop(0.4, '#ff8ecf');
+    pg.addColorStop(1, '#ff2f9e');
+    sceneCtx.fillStyle = pg;
+
+    sceneCtx.beginPath();
+    sceneCtx.moveTo(0,0);
+    sceneCtx.bezierCurveTo(-len*0.28*widthMul, -len*0.35, -len*0.22*widthMul, -len*0.85, 0, -len);
+    sceneCtx.bezierCurveTo(len*0.22*widthMul, -len*0.85, len*0.28*widthMul, -len*0.35, 0, 0);
+    sceneCtx.fill();
+
+    if (curl > 0.15){
+      sceneCtx.save();
+      sceneCtx.translate(0,-len);
+      sceneCtx.rotate(curl*0.9);
+      sceneCtx.fillStyle = 'rgba(255,255,255,0.55)';
+      sceneCtx.beginPath();
+      sceneCtx.ellipse(0, -len*0.06, len*0.12, len*0.05, 0, 0, Math.PI*2);
+      sceneCtx.fill();
+      sceneCtx.restore();
+    }
+
+    sceneCtx.strokeStyle = 'rgba(255,255,255,0.25)';
+    sceneCtx.lineWidth = 0.8;
+    sceneCtx.beginPath();
+    sceneCtx.moveTo(0,-2);
+    sceneCtx.lineTo(0,-len*0.9);
+    sceneCtx.stroke();
+
+    sceneCtx.restore();
+  }
+
+  const coreR = 6 + bloom*10;
+  sceneCtx.shadowColor = '#ffe08a';
+  sceneCtx.shadowBlur = 25 + bloom*20;
+  const core = sceneCtx.createRadialGradient(0,0,0,0,0,coreR);
+  core.addColorStop(0, '#fff6da');
+  core.addColorStop(0.5, '#ffdf8a');
+  core.addColorStop(1, '#ffb347');
+  sceneCtx.fillStyle = core;
+  sceneCtx.beginPath();
+  sceneCtx.arc(0,0,coreR,0,Math.PI*2);
+  sceneCtx.fill();
+
+  if (bloom > 0.3){
+    sceneCtx.shadowBlur = 8;
+    for(let i=0;i<6;i++){
+      const a = (i/6)*Math.PI*2 + t*0.3;
+      const sl = coreR + 10*bloom;
+      sceneCtx.strokeStyle = '#ffdf8a';
+      sceneCtx.lineWidth = 1.2;
+      sceneCtx.beginPath();
+      sceneCtx.moveTo(0,0);
+      sceneCtx.lineTo(Math.cos(a)*sl, Math.sin(a)*sl);
+      sceneCtx.stroke();
+      sceneCtx.fillStyle = '#fff2c2';
+      sceneCtx.beginPath();
+      sceneCtx.arc(Math.cos(a)*sl, Math.sin(a)*sl, 1.6, 0, Math.PI*2);
+      sceneCtx.fill();
+    }
+  }
+
+  sceneCtx.restore();
+
+  if (bloom > 0.75 && Math.random() < 0.1){
+    particles.push({
+      x: cx + (Math.random()-0.5)*40,
+      y: cy + (Math.random()-0.5)*30,
+      vy: -0.3 - Math.random()*0.5,
+      life: 1,
+      r: 1 + Math.random()*1.8
+    });
+  }
+}
+
+function drawButterfly(x, y, scale, flapPhase, wingColor){
+  sceneCtx.save();
+  sceneCtx.translate(x, y);
+  sceneCtx.scale(scale, scale);
+
+  const flap = 0.25 + 0.75*Math.abs(Math.sin(flapPhase));
+
+  sceneCtx.shadowColor = wingColor;
+  sceneCtx.shadowBlur = 14;
+
+  [-1,1].forEach(side => {
+    sceneCtx.save();
+    sceneCtx.scale(side*flap, 1);
+    const g = sceneCtx.createLinearGradient(0,-16,16,10);
+    g.addColorStop(0, '#fff6da');
+    g.addColorStop(1, wingColor);
+    sceneCtx.fillStyle = g;
+
+    // upper wing
+    sceneCtx.beginPath();
+    sceneCtx.moveTo(0,-2);
+    sceneCtx.quadraticCurveTo(15,-20,5,-3);
+    sceneCtx.quadraticCurveTo(11,5,0,-2);
+    sceneCtx.fill();
+
+    // lower wing
+    sceneCtx.beginPath();
+    sceneCtx.moveTo(0,2);
+    sceneCtx.quadraticCurveTo(10,11,3,6);
+    sceneCtx.quadraticCurveTo(6,13,0,2);
+    sceneCtx.fill();
+    sceneCtx.restore();
+  });
+
+  sceneCtx.shadowBlur = 0;
+  sceneCtx.fillStyle = '#3a2a1a';
+  sceneCtx.beginPath();
+  sceneCtx.ellipse(0,0,1.6,9,0,0,Math.PI*2);
+  sceneCtx.fill();
+
+  sceneCtx.strokeStyle = '#3a2a1a';
+  sceneCtx.lineWidth = 0.8;
+  sceneCtx.beginPath();
+  sceneCtx.moveTo(0,-9); sceneCtx.quadraticCurveTo(-3,-13,-2,-15);
+  sceneCtx.moveTo(0,-9); sceneCtx.quadraticCurveTo(3,-13,2,-15);
+  sceneCtx.stroke();
+
+  sceneCtx.restore();
+}
+
+let butterflyEntry = { active:false, startT:0 };
+
+function drawButterflyPair(cx, cy, bloom, canvasWidth){
+  if (bloom < 0.85){ butterflyEntry.active = false; return; }
+  if (!butterflyEntry.active){ butterflyEntry.active = true; butterflyEntry.startT = t; }
+
+  const elapsed = t - butterflyEntry.startT;
+  const entryDur = 1.6; // seconds to fly in from off-screen
+  const entryProgress = Math.min(1, elapsed / entryDur);
+  const easedEntry = 1 - Math.pow(1 - entryProgress, 3); // ease-out cubic
+  const fadeAlpha = Math.min(1, entryProgress * 2.5);
+
+  const orbitR = 150;
+  [-1,1].forEach((side, idx) => {
+    // start well off-screen on each side
+    const startX = cx + side * (canvasWidth*0.62 + 40);
+    const startY = cy - 60 + side*40;
+
+    // continuous orbit target around the flower cluster
+    const orbitAngle = t*0.5 + (idx===0?0:Math.PI*0.85);
+    const targetX = cx + side*(orbitR + Math.sin(t*1.2+idx)*14);
+    const targetY = cy - 30 + Math.sin(orbitAngle*1.7)*22;
+
+    const bx = lerp(startX, targetX, easedEntry);
+    const by = lerp(startY, targetY, easedEntry);
+    const flapPhase = t*13 + idx*1.7;
+
+    sceneCtx.save();
+    sceneCtx.globalAlpha = fadeAlpha;
+    drawButterfly(bx, by, 2.6, flapPhase, idx===0 ? '#ff62c4' : '#ffb35e');
+    sceneCtx.restore();
+  });
+}
+
+function drawParticles(){
+  for(let i=particles.length-1;i>=0;i--){
+    const p = particles[i];
+    p.y += p.vy;
+    p.life -= 0.012;
+    if (p.life <= 0){ particles.splice(i,1); continue; }
+    sceneCtx.save();
+    sceneCtx.globalAlpha = Math.max(0,p.life);
+    sceneCtx.shadowColor = '#ffe08a';
+    sceneCtx.shadowBlur = 10;
+    sceneCtx.fillStyle = '#fff2c2';
+    sceneCtx.beginPath();
+    sceneCtx.arc(p.x,p.y,p.r,0,Math.PI*2);
+    sceneCtx.fill();
+    sceneCtx.restore();
+  }
+}
+
+function render(){
+  t += 0.016;
+  const w = sceneCanvas.width, h = sceneCanvas.height;
+  sceneCtx.clearRect(0,0,w,h);
+  drawVideoBackground(w,h);
+
+  dispLeftRatio = lerp(dispLeftRatio, targetLeftRatio, 0.08);
+  dispRightRatio = lerp(dispRightRatio, targetRightRatio, 0.08);
+
+  leftBar.style.width = (dispLeftRatio*100).toFixed(0)+'%';
+  rightBar.style.width = (dispRightRatio*100).toFixed(0)+'%';
+  leftPctEl.textContent = (dispLeftRatio*100).toFixed(0)+'%';
+  rightPctEl.textContent = (dispRightRatio*100).toFixed(0)+'%';
+
+  // snap fully to zero so the stem truly disappears at zero pinch distance
+  if (Math.abs(dispLeftRatio - targetLeftRatio) < 0.0015) dispLeftRatio = targetLeftRatio;
+  if (Math.abs(dispRightRatio - targetRightRatio) < 0.0015) dispRightRatio = targetRightRatio;
+
+  const baseX = w/2, baseY = h - 40;
+
+  // three separate stems from the same base point, each leaning a different way,
+  // each carrying its own flower at the tip
+  const stems = [
+    {topXOffset:-95, swayPhase:1.7, heightMul:0.86, leafSlots:[0.4, 0.78], flowerScale:0.85},
+    {topXOffset:0,    swayPhase:0.0, heightMul:1.0,  leafSlots:[0.35, 0.7], flowerScale:1.05},
+    {topXOffset:95,  swayPhase:3.1, heightMul:0.86, leafSlots:[0.42, 0.8], flowerScale:0.85}
+  ];
+
+  let anyStemPresent = false;
+  let centerTip = {x: baseX, y: baseY};
+
+  stems.forEach((s, idx) => {
+    const heightFrac = dispLeftRatio * s.heightMul;
+    const tip = drawStemAndLeaves(baseX, baseY, heightFrac, s.topXOffset, s.swayPhase, s.leafSlots);
+    const stemPresent = !tip.hidden && dispLeftRatio > 0.03;
+    if (stemPresent) anyStemPresent = true;
+    if (idx === 1) centerTip = {x: tip.tipX, y: tip.tipY};
+    drawLily(tip.tipX, tip.tipY - 6, dispRightRatio, stemPresent, s.flowerScale, s.swayPhase);
+  });
+
+  if (anyStemPresent){
+    drawButterflyPair(centerTip.x, centerTip.y, dispRightRatio, w);
+  }
+  drawParticles();
+
+  requestAnimationFrame(render);
+}
+render();
+</script>
+</body>
+</html>
